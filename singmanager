@@ -22,15 +22,18 @@ SELF_BACKEND="false"
 NGINX_CERT_FILE="/etc/nginx/ssl/fullchain.cer"                                                                   
 NGINX_KEY_FILE="/etc/nginx/ssl/private.key"                                                                      
 NGINX_CONFIG_VALID="false"                                                                                       
-# Required with SELF_BACKEND=true. The domain must be hosted on Cloudflare DNS.                                   @@
+# Required with SELF_BACKEND=true. Must have a hostname prefix; its parent gets a wildcard certificate.           @@
+# The domain must be hosted on Cloudflare DNS.                                                                    @@
 SELF_DOMAIN=""                                                                                                   
 # Contact address used to register the Let's Encrypt ACME account.                                                @@
 ACME_EMAIL=""                                                                                                    
+# Reality SNI and handshake target used when SELF_BACKEND=false.                                                  @@
+PUBLIC_REALITY_DOMAIN="www.catalog.update.microsoft.com"
 #                                                                                                                 @@
 # Required only when SELF_BACKEND=true; URL must contain nginx/nginx.conf and nginx/html/.                        @@
 NGINX_RELEASE_URL="https://github.com/Cerostep/sing-manager/releases/download/v1.0.0/nginx.tar.gz"               
 # Set this to any sing-box release version supported by the installer.                                            @@
-SING_BOX_VERSION="1.14.4"                                                                                        
+SING_BOX_VERSION="1.14.9"
 SING_BOX_INSTALL_URL="https://sing-box.app/install.sh"                                                           
 #                                                                                                                 @@
 # WARP+ outbound support is optional. Set to "true" to enable it.                                                 @@
@@ -134,6 +137,7 @@ sing_box_version_matches() {
 
 validate_sing_box_config() {
     local config_file=$1
+    local expected_server_name
 
     if [[ ! -s "$config_file" ]]; then
         log_error "Generated sing-box configuration is missing or empty: $config_file"
@@ -141,6 +145,16 @@ validate_sing_box_config() {
     fi
     if ! run_logged sing-box check -c "$config_file"; then
         log_error "Generated configuration is not supported by sing-box version $SING_BOX_VERSION; see $LOG_FILE"
+        return 1
+    fi
+    if [[ "$SELF_BACKEND" == "true" ]]; then
+        expected_server_name="$SELF_DOMAIN"
+    else
+        expected_server_name="$PUBLIC_REALITY_DOMAIN"
+    fi
+    if ! jq -e --arg server_name "$expected_server_name" \
+        '.inbounds[0].tls.server_name == $server_name' "$config_file" >/dev/null; then
+        log_error "Generated VLESS TLS server name does not match the selected deployment settings"
         return 1
     fi
     log_success "Generated sing-box configuration is valid for version $SING_BOX_VERSION"
@@ -241,9 +255,9 @@ installation_is_valid() {
         expected_handshake_port=18443
         expected_server_name="$SELF_DOMAIN"
     else
-        expected_handshake_server="cdnjs.cloudflare.com"
+        expected_handshake_server="$PUBLIC_REALITY_DOMAIN"
         expected_handshake_port=443
-        expected_server_name="cdnjs.cloudflare.com"
+        expected_server_name="$PUBLIC_REALITY_DOMAIN"
     fi
     if [[ "$ENABLE_WARPPLUS" == "true" ]]; then
         expected_outbound_type="socks"
@@ -626,6 +640,10 @@ validate_self_backend_settings() {
         log_error "SELF_DOMAIN must be a valid public DNS name when SELF_BACKEND=true"
         return 1
     fi
+    if [[ "$SELF_DOMAIN" != *.*.* ]]; then
+        log_error "SELF_DOMAIN must contain at least three labels to request its wildcard parent"
+        return 1
+    fi
     if [[ ! "$ACME_EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
         log_error "Set ACME_EMAIL to a valid contact email for the ACME account"
         return 1
@@ -666,7 +684,7 @@ install_acme_sh() {
 }
 
 obtain_nginx_certificate() {
-    local root_home acme_home acme_script account_config cloudflare_token cert_public_key key_public_key
+    local root_home acme_home acme_script account_config cloudflare_token acme_domain cert_public_key key_public_key
     local previous_umask
 
     root_home=$(getent passwd root | cut -d: -f6)
@@ -677,6 +695,7 @@ obtain_nginx_certificate() {
     acme_home="$root_home/.acme.sh"
     acme_script="$acme_home/acme.sh"
     account_config="$acme_home/account.conf"
+    acme_domain="*.${SELF_DOMAIN#*.}"
 
     install_acme_sh "$root_home" || return 1
     mkdir -p /etc/nginx/ssl || {
@@ -716,11 +735,11 @@ obtain_nginx_certificate() {
 
     previous_umask=$(umask)
     umask 077
-    log_info "Requesting or renewing the $SELF_DOMAIN certificate using acme.sh and Cloudflare DNS-01..."
+    log_info "Requesting or renewing the $acme_domain certificate for $SELF_DOMAIN using acme.sh and Cloudflare DNS-01..."
     if ! run_logged env HOME="$root_home" "$acme_script" --set-default-ca --server letsencrypt ||
         ! run_logged env HOME="$root_home" "$acme_script" --issue \
-            --server letsencrypt --dns dns_cf -d "$SELF_DOMAIN" ||
-        ! run_logged env HOME="$root_home" "$acme_script" --install-cert -d "$SELF_DOMAIN" \
+            --server letsencrypt --dns dns_cf -d "$acme_domain" ||
+        ! run_logged env HOME="$root_home" "$acme_script" --install-cert -d "$acme_domain" \
             --key-file "$NGINX_KEY_FILE" \
             --fullchain-file "$NGINX_CERT_FILE" \
             --reloadcmd "nginx -t && if systemctl is-active --quiet nginx; then systemctl reload nginx; else systemctl start nginx; fi"; then
@@ -764,7 +783,7 @@ obtain_nginx_certificate() {
         log_error "The Nginx certificate and private key do not match"
         return 1
     fi
-    log_success "ACME certificate installed and validated for $SELF_DOMAIN"
+    log_success "ACME wildcard certificate $acme_domain installed and validated for $SELF_DOMAIN"
 }
 
 validate_nginx_certificate() {
@@ -1043,6 +1062,18 @@ install_sing_box() {
 
 }
 
+set_reality_target() {
+    if [[ "$SELF_BACKEND" == "true" ]]; then
+        handshake_server="127.0.0.1"
+        handshake_port="18443"
+        server_name="$SELF_DOMAIN"
+    else
+        handshake_server="$PUBLIC_REALITY_DOMAIN"
+        handshake_port="443"
+        server_name="$PUBLIC_REALITY_DOMAIN"
+    fi
+}
+
 generate_sg_config() {
     local config_file="/etc/sing-box/vless.json"
     local temporary_config
@@ -1073,15 +1104,10 @@ generate_sg_config() {
     echo -e "${YELLOW}[Reality Configuration]${NC}"
     echo "Configure Reality server name and handshake target:"
     
-    if [[ ${SELF_BACKEND} == "true" ]]; then
-        handshake_server="127.0.0.1"
-        handshake_port="18443"
-        server_name="$SELF_DOMAIN"
+    set_reality_target
+    if [[ "$SELF_BACKEND" == "true" ]]; then
         log_info "Reality handshake target set to: $handshake_server:$handshake_port (self-hosted)"
     else
-        handshake_server="cdnjs.cloudflare.com"
-        handshake_port="443"
-        server_name="cdnjs.cloudflare.com"
         log_info "Using default Reality handshake target $handshake_server:$handshake_port"
     fi
     echo ""
@@ -1401,6 +1427,8 @@ run_installation() {
 # ============================================================================
 create_vless_json() {
     local output_file=$1
+    set_reality_target
+
     cat > "$output_file" << VLESS_JSON
 {
     "log": {
@@ -1420,15 +1448,6 @@ create_vless_json() {
             {
                 "tag": "local",
                 "type": "local"
-            }
-        ],
-        "rules": [
-            {
-                "rule_set": [
-                    "geosite-disney",
-                    "geosite-reddit"
-                ],
-                "server": "dns-cloudflare"
             }
         ],
         "final": "dns-cloudflare",
@@ -1487,13 +1506,6 @@ create_vless_json() {
             {
                 "rule_set": "geoip-private",
                 "outbound": "block"
-            },
-            {
-                "rule_set": [
-                    "geosite-disney",
-                    "geosite-reddit"
-                ],
-                "outbound": "warpplus-out"
             }
         ],
         "rule_set": [
@@ -1516,20 +1528,6 @@ create_vless_json() {
                 "type": "remote",
                 "format": "binary",
                 "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
-                "download_detour": "direct"
-            },
-            {
-                "tag": "geosite-disney",
-                "type": "remote",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/disney.srs",
-                "download_detour": "direct"
-            },
-            {
-                "tag": "geosite-reddit",
-                "type": "remote",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/reddit.srs",
                 "download_detour": "direct"
             }
         ],
