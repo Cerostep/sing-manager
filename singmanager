@@ -1382,11 +1382,7 @@ run_installation() {
         },'
     else
         # WRAPPLUS_OUTBOUND is empty when not enabled.
-        # fake outbound
-        WRAPPLUS_OUTBOUND='{
-            "tag": "warpplus-out",
-            "type": "direct"
-        },'
+        WRAPPLUS_OUTBOUND=''
     fi
     if [[ -n "$REPLY" && ! $REPLY =~ ^[Yy]$ ]]; then
         echo -e "${YELLOW}Installation cancelled by user${NC}"
