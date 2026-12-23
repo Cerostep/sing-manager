@@ -28,7 +28,7 @@ SELF_DOMAIN=""
 # Contact address used to register the Let's Encrypt ACME account.                                                @@
 ACME_EMAIL=""                                                                                                    
 # Reality SNI and handshake target used when SELF_BACKEND=false.                                                  @@
-PUBLIC_REALITY_DOMAIN="www.catalog.update.microsoft.com"
+PUBLIC_REALITY_DOMAIN="www.microsoft.com"
 #                                                                                                                 @@
 # Required only when SELF_BACKEND=true; URL must contain nginx/nginx.conf and nginx/html/.                        @@
 NGINX_RELEASE_URL="https://github.com/Cerostep/sing-manager/releases/download/v1.0.0/nginx.tar.gz"               
